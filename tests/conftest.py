@@ -24,7 +24,7 @@ from fake_api import FakeApi  # noqa: E402
 def api(monkeypatch):
     """Fresh fake API and empty state for every test."""
     fake = FakeApi()
-    monkeypatch.setattr(server, "_client", httpx.Client(base_url=server.BASE_URL, transport=fake.transport()))
+    monkeypatch.setattr(server, "_client", httpx.Client(base_url=server.BASE_URL, headers=server._client.headers, transport=fake.transport()))
     server.STATE_FILE.unlink(missing_ok=True)
     server._children_cache.clear()
     yield fake

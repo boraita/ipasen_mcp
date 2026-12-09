@@ -54,6 +54,7 @@ Full guide: ACTIONS.md next to server.py.
 #   additive      actions that create something new (absence report, message, meeting...)
 #   destructive   actions that delete, overwrite or irreversibly answer something
 #   idempotent    actions where repeating the same call changes nothing more
+#   download      reads from the iPasen API and writes local files
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
 SESSION = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True)
 LOCAL_STATE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -61,6 +62,7 @@ ADDITIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotent
 DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
 DESTRUCTIVE_IDEMPOTENT = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True)
 SETTING = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True)
+DOWNLOAD = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True)
 
 _client = httpx.Client(
     base_url=BASE_URL,
@@ -152,14 +154,18 @@ def _token_login(code_2fa: str = "", trust_device: bool = True) -> dict:
     raise RuntimeError(f"Login rejected ({error.get('status', r.status_code)}): {error.get('detail') or body.get('message')}")
 
 
-def _request(method: str, path: str, params: dict | None = None, retry: bool = True, **body):
+def _token() -> str:
     token = _load_state().get("access_token")
     if not token:
         result = _token_login()
         if not result["ok"]:
             raise RuntimeError(f"2FA code required (sent to {result.get('sent_to')}): use login(code=...)")
         token = _load_state()["access_token"]
+    return token
 
+
+def _request(method: str, path: str, params: dict | None = None, retry: bool = True, **body):
+    token = _token()
     params = {k: v for k, v in (params or {}).items() if v is not None and v != ""}
     r = _client.request(method, path, params=params, headers={"Authorization": f"Bearer {token}"}, **body)
     if renewed := r.headers.get("token-renew"):
@@ -227,9 +233,25 @@ def _resolve(child: str = "") -> list[dict]:
     return found
 
 
+def _label(k: dict) -> str:
+    """Key for one child's results: the first name, plus the school when it is not unique.
+
+    info-session lists one entry per enrollment, so a child enrolled at two centres (e.g. a school
+    and a music conservatory) appears twice with the same name.
+    """
+    name = k.get("simpleName", k["enrollment"])
+    same_name = [x for x in _children() if x.get("simpleName", x["enrollment"]) == name]
+    if len(same_name) == 1:
+        return name
+    school = k.get("description")
+    if school and sum(x.get("description") == school for x in same_name) == 1:
+        return f"{name} ({school})"
+    return f"{name} ({k['enrollment']})"
+
+
 def _per_child(child: str, fetch) -> dict:
-    """Run `fetch(kid)` for each selected child and return the results keyed by first name."""
-    return {k.get("simpleName", k["enrollment"]): fetch(k) for k in _resolve(child)}
+    """Run `fetch(kid)` for each selected enrollment and return the results keyed by _label."""
+    return {_label(k): fetch(k) for k in _resolve(child)}
 
 
 def _iso(day: str) -> str:
@@ -266,7 +288,8 @@ def children() -> list:
     """Children linked to the account: name, year, class group, tutor, school and enrollment number.
 
     Every other tool accepts `child` as a first name (e.g. 'Ana') or enrollment number;
-    leave it empty to get all children.
+    leave it empty to get all children. A child enrolled at several centres is listed once per
+    enrollment; actions then need the enrollment number.
     """
     return [
         {
@@ -321,9 +344,10 @@ def overview(child: str = "") -> dict:
     def per_kid(k):
         e = k["enrollment"]
         graded = [a for a in activity_grades(k["enrollment"], only_graded=True)]
+        types = [i.get("type") for i in _absence_items(k)]
         return {
             "course": f'{k.get("course")} {k.get("unity")}',
-            "absences": len(_get("faltas/get-faltas", enrollment=e)),
+            "absences": {"unjustified": types.count("I"), "justified": types.count("J"), "late_arrivals": types.count("R")},
             "latest_grades": sorted(graded, key=lambda a: _iso(a.get("date", "01/01/1970")), reverse=True)[:8],
             "authorizations_unsigned": [a.get("motive") for a in _get("seguimiento/get-aut-act", enrollment=e) if not a.get("signature")],
             "observations": len(_get("seguimiento/observaciones", enrollment=e)),
@@ -385,7 +409,11 @@ def tutor(child: str = "") -> dict:
 
 @mcp.tool(annotations=READ_ONLY)
 def absences(child: str = "") -> dict:
-    """Absences and late arrivals recorded by the school, with their justification status."""
+    """Absences and late arrivals recorded by the school, grouped by month.
+
+    Each item's `type` is the status: J justified, I unjustified, R late arrival (`typetext` says the
+    same in Spanish). `motive` / `codejustification` are only set when the family sent a justification.
+    """
     return _per_child(child, lambda k: _get("faltas/get-faltas", enrollment=k["enrollment"]))
 
 
@@ -426,6 +454,21 @@ def term_grades(child: str = "") -> dict:
     return _per_child(child, lambda k: _get("seguimiento/get-notas-convocatorias", enrollment=k["enrollment"]))
 
 
+_UNGRADED = {"sin calificar", "sin calificacion", "no calificado"}
+
+
+def _grade(value):
+    """A grade as the school wrote it (number or text such as 'Bien'), or None when there is none.
+
+    Ungraded activities carry the text 'Sin Calificar' in the grade field.
+    """
+    if isinstance(value, str):
+        value = value.strip()
+        if not value or _fold(value) in _UNGRADED:
+            return None
+    return value
+
+
 def activity_grades(enrollment: str, subject: str = "", only_graded: bool = False, period: str = "") -> list:
     rows = []
     for p in _get("seguimiento/get-actividades-evaluables-criterios", enrollment=enrollment):
@@ -437,8 +480,10 @@ def activity_grades(enrollment: str, subject: str = "", only_graded: bool = Fals
             for a in s.get("activities", []):
                 # Criterion grades come per delivery (diary_score) or, for some activities, directly on the activity.
                 scores = [n for d in a.get("diary_score", []) for n in d.get("note_array") or []]
-                scores += [n for n in a.get("note_array") or [] if n.get("note") is not None]
-                overall = [d["note"] for d in a.get("diary_score", []) if d.get("note")]
+                scores = [n for n in scores + (a.get("note_array") or []) if _grade(n.get("note")) is not None]
+                # The overall grade is on the activity; diary_score[].note is kept as a fallback.
+                overall = [g for g in [_grade(a.get("note"))] + [_grade(d.get("note")) for d in a.get("diary_score", [])]
+                           if g is not None]
                 comments = [d["comment"] for d in a.get("diary_score", []) if d.get("comment")]
                 if only_graded and not scores and not overall:
                     continue
@@ -451,7 +496,7 @@ def activity_grades(enrollment: str, subject: str = "", only_graded: bool = Fals
                     "date": a.get("start_date"),
                     "delivered": next((d["delivery_date"] for d in a.get("diary_score", []) if d.get("delivery_date")), None),
                     "grade": overall[0] if overall else None,
-                    "criteria_grades": [{"grade": n.get("note"), "criterion": n.get("description")} for n in scores],
+                    "criteria_grades": [{"grade": _grade(n.get("note")), "criterion": n.get("description")} for n in scores],
                     "comment": comments[0] if comments else None,
                 })
     return [{k: v for k, v in r.items() if v not in (None, [], "")} for r in rows]
@@ -573,10 +618,10 @@ def school_info(child: str = "") -> dict:
     school, so the data comes from the app's home screen instead.)
     """
     sons = _get("generales/home")[0]["session"][0]["sons"]
-    wanted = {k["enrollment"] for k in _resolve(child)}
+    labels = {k["enrollment"]: _label(k) for k in _resolve(child)}
     return {
-        s["simpleName"]: {k: e.get(k) for k in ("denomination", "center", "phone_centro", "web", "course", "unit", "tutor")}
-        for s in sons for e in s.get("enrollment", []) if e["enrollment"] in wanted
+        labels[e["enrollment"]]: {k: e.get(k) for k in ("denomination", "center", "phone_centro", "web", "course", "unit", "tutor")}
+        for s in sons for e in s.get("enrollment", []) if e["enrollment"] in labels
     }
 
 
@@ -658,6 +703,61 @@ def read_message(message_id: int) -> dict:
         "text": _text(m.get("body_message", "")),
         "attachments": [{"name": a.get("attachmentName") or a.get("name"), "url": a.get("url")} for a in m.get("attachments", [])],
     }
+
+
+MAX_DOWNLOAD = 25 * 1024 * 1024
+MAX_REDIRECTS = 5
+
+
+def _download(url: str, retry: bool = True) -> bytes:
+    """GET an attachment URL with the session token (the server answers 401 without it).
+
+    The token only goes to the iPasen host: other hosts, also as redirect targets, are refused.
+    """
+    target = _client.base_url.join(url)
+    for _ in range(MAX_REDIRECTS + 1):
+        if (target.scheme, target.host, target.port) != (_client.base_url.scheme, _client.base_url.host, _client.base_url.port):
+            raise RuntimeError(f"Refusing to send the iPasen token to {target.host}")
+        r = _client.get(target, headers={"Authorization": f"Bearer {_token()}"})
+        if renewed := r.headers.get("token-renew"):
+            _save_state(access_token=renewed)
+        if r.status_code == 401 and retry:
+            _save_state(access_token=None)
+            return _download(url, retry=False)
+        if not r.is_redirect:
+            break
+        target = target.join(r.headers["location"])
+    else:
+        raise RuntimeError(f"Too many redirects downloading {url}")
+    r.raise_for_status()
+    if len(r.content) > MAX_DOWNLOAD:
+        raise RuntimeError(f"Attachment larger than {MAX_DOWNLOAD // (1024 * 1024)} MB")
+    return r.content
+
+
+@mcp.tool(annotations=DOWNLOAD)
+def download_attachments(message_id: int, name: str = "", folder: str = "") -> dict:
+    """Save the attachments of a message to local files (does not mark it as read).
+
+    Args:
+        message_id: `id` returned by messages
+        name: only the attachment with this file name (default: all)
+        folder: where to save them (default ~/Downloads/ipasen/<message_id>)
+    """
+    attachments = [a for a in read_message(message_id)["attachments"] if a.get("url") and (not name or a.get("name") == name)]
+    if not attachments:
+        raise ValueError(f"Message {message_id} has no attachment{' named ' + name if name else 's'}")
+    dest = Path(folder).expanduser() if folder else Path.home() / "Downloads" / "ipasen" / str(message_id)
+    dest.mkdir(parents=True, exist_ok=True)
+    saved = []
+    for i, a in enumerate(attachments, 1):
+        filename = Path(a.get("name") or "").name or f"attachment-{i}"
+        if any(s["file"] == str(dest / filename) for s in saved):
+            filename = f"{i}-{filename}"
+        content = _download(a["url"])
+        (dest / filename).write_bytes(content)
+        saved.append({"name": a.get("name"), "file": str(dest / filename), "bytes": len(content)})
+    return {"folder": str(dest), "files": saved}
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -864,7 +964,8 @@ def _date(value: str) -> date:
 
 def _one(child: str) -> dict:
     kids = _resolve(child)
-    _check(child and len(kids) == 1, f"Name exactly one student in `child` (options: {', '.join(k['simpleName'] for k in _children())})")
+    options = ", ".join(f"{_label(k)} = {k['enrollment']}" for k in _children())
+    _check(child and len(kids) == 1, f"Name exactly one student in `child`, by first name or enrollment (options: {options})")
     return kids[0]
 
 
@@ -1103,6 +1204,7 @@ def justify_absence(child: str, absence_code: str, reason: str, observations: st
     match = [i for i in _absence_items(k) if str(i.get("codeabsence")) == str(absence_code)]
     _check(match, f"{k['simpleName']} has no absence with code {absence_code} (see absences())")
     item = match[0]
+    _check(item.get("type") != "J", f"Absence {absence_code} is already justified")
     _check(item.get("canjustified", True), "The school does not allow justifying this absence from iPasen")
     motives = _get("faltas/motivos")
     motive = [m for m in motives if str(m["code"]) == reason or _fold(m["description"]) == _fold(reason)]

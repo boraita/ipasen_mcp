@@ -7,6 +7,7 @@ import pytest
 from mcp.server.fastmcp.exceptions import ToolError
 
 import server
+from fake_api import ATTACHMENT
 
 HINTS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
 REAL_TELEGRAM = server._telegram  # captured before the `telegram` fixture patches it
@@ -48,7 +49,8 @@ def test_annotations_match_behaviour():
         assert by_name[name].destructiveHint is False, name
     for name in ("logout", "mark_digested"):
         assert by_name[name].openWorldHint is False, name
-    queries = set(by_name) - actions - {"login", "logout", "mark_digested"}
+    assert by_name["download_attachments"] == server.DOWNLOAD
+    queries = set(by_name) - actions - {"login", "logout", "mark_digested", "download_attachments"}
     for name in queries:
         assert by_name[name] == server.READ_ONLY, name
 
@@ -69,7 +71,8 @@ def tool_args(tmp_path) -> dict:
         "authorization_detail": {"authorization_id": "AUT1"}, "pickup_people": {}, "school_services": {},
         "school_history": {}, "textbooks": {}, "tutorships": {}, "access_keys": {}, "scholarships": {},
         "documents_to_sign": {}, "school_info": {}, "school_calendar": {}, "notice_board": {}, "messages": {},
-        "read_message": {"message_id": 100}, "sent_messages": {}, "notifications": {}, "news": {},
+        "read_message": {"message_id": 100}, "download_attachments": {"message_id": 100, "folder": str(tmp_path / "dl")},
+        "sent_messages": {}, "notifications": {}, "news": {},
         "raw_get": {"path": "faltas/motivos"}, "school_digest": {},
         "mark_digested": {"decisions": [{"id": 100, "outcome": "event", "why": "test"}]},
         "absence_slots": {"child": "Ana", "day": TOMORROW},
@@ -144,13 +147,61 @@ def test_messages_merge_copies_per_child(api):
 def test_read_message_picks_requested_message(api):
     m = call("read_message", {"message_id": 100})
     assert m["subject"] == "Excursión" and m["students"] == ["Ana", "Pablo"]
-    assert m["attachments"] == [{"name": "a.pdf", "url": "https://example.org/a.pdf"}]
+    assert m["attachments"] == [{"name": "a.pdf", "url": ATTACHMENT + "7"}]
+
+
+def test_download_attachments_sends_the_token(api, tmp_path):
+    result = call("download_attachments", {"message_id": 100, "folder": str(tmp_path)})
+    assert result["files"] == [{"name": "a.pdf", "file": str(tmp_path / "a.pdf"), "bytes": 13}]
+    assert (tmp_path / "a.pdf").read_bytes() == b"%PDF-1.4 fake"
+    request = api.downloads[-1]
+    assert request.headers["authorization"] == "Bearer token-1"
+    assert request.headers["user-agent"] == server.USER_AGENT
+
+
+def test_download_follows_same_origin_redirects_only(api):
+    assert server._download(ATTACHMENT + "8") == b"%PDF-1.4 fake"
+    with pytest.raises(RuntimeError, match="example.org"):
+        server._download(ATTACHMENT + "9")
+    with pytest.raises(RuntimeError, match="example.org"):
+        server._download("https://example.org/a.pdf")
+    assert all(r.url.host == "seneca.juntadeandalucia.es" for r in api.downloads)
 
 
 def test_grades_include_criteria(api):
     grades = call("grades", {"child": "Ana"})["Ana"]
-    assert grades == [g for g in grades if g["activity"] == "Speaking"]  # only graded by default
+    assert [g["activity"] for g in grades] == ["Speaking", "Project"]  # only graded by default
     assert grades[0]["criteria_grades"][0]["grade"] == 10
+
+
+def test_overall_grade_is_on_the_activity(api):
+    project = next(g for g in call("grades", {"child": "Ana"})["Ana"] if g["activity"] == "Project")
+    assert project["grade"] == "7,5"
+
+
+def test_sin_calificar_is_not_a_grade(api):
+    quiz = next(g for g in call("grades", {"child": "Ana", "only_graded": False})["Ana"] if g["activity"] == "Quiz")
+    assert "grade" not in quiz and "criteria_grades" not in quiz
+    assert all(g.get("grade") != "Sin Calificar" for g in call("school_digest", {})["grades"])
+
+
+def test_overview_counts_absences_by_type(api):
+    ana = call("overview", {"child": "Ana"})["children"]["Ana"]
+    assert ana["absences"] == {"unjustified": 1, "justified": 2, "late_arrivals": 1}
+
+
+def test_justify_rejects_an_already_justified_absence(api):
+    result = call("justify_absence", {"child": "Ana", "absence_code": "A4", "reason": "Enfermedad"})
+    assert result["status"].startswith("REJECTED") and "already justified" in result["reason"]
+
+
+def test_child_at_two_centres_keeps_both_enrollments(api):
+    api.two_centres = True
+    assert set(call("absences", {"child": "Ana"})) == {"Ana (CEIP Test)", "Ana (Conservatorio Test)"}
+    assert set(call("school_info")) == {"Ana (CEIP Test)", "Ana (Conservatorio Test)", "Pablo"}
+    result = call("report_absence", {"child": "Ana", "start": TOMORROW})
+    assert result["status"].startswith("REJECTED") and "Ana (Conservatorio Test) = 1003" in result["reason"]
+    assert call("report_absence", {"child": "1001", "start": TOMORROW})["preview"]["student"] == "Ana Prueba"
 
 
 # ── Digest ────────────────────────────────────────────────────────────────────
