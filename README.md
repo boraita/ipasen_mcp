@@ -254,6 +254,7 @@ Advice for keeping agents safe: [CLIENTS.md](CLIENTS.md).
 | `schedule` | weekly timetable by day (`day` filter, English or Spanish) |
 | `absences` / `absence_notices` | absences recorded by the school / absences reported by the family |
 | `messages` / `read_message` | inbox (merged per child; `unread_only`, `child`, `search`) / full text and attachments |
+| `download_attachments` | save a message's attachments to local files (default `~/Downloads/ipasen/<id>`) |
 | `sent_messages`, `notifications`, `news` | sent box, automatic notifications, general announcements |
 | `upcoming_events` / `school_calendar` | agenda (holidays, trips, exams) / official school calendar |
 | `tutor` | class tutor, family office hours, teaching team |
@@ -322,6 +323,12 @@ Known server quirks:
 - The agenda only accepts `yyyy-mm-dd` dates after the start of the school year.
 - `mensajeria/get-conversaciones` returns the whole conversation with a sender (10 per page,
   oldest first); `read_message` picks the requested message from it.
+- `generales/info-session` lists one entry per enrollment: a child at two centres (e.g. school and
+  music conservatory) appears twice, and results are keyed `Name (school)` for that child.
+- Gradebook: the overall grade of an activity is `note` on the activity (`diary_score[].note` stays
+  empty); `Sin Calificar` there means not graded yet.
+- Absences: `type` is `J` (justified), `I` (unjustified) or `R` (late arrival).
+- Attachment URLs (`mensajeria/descarga-adj-men?code=…`) need the bearer token (401 without it).
 - "Administrador PASEN" notices are regenerated on every request and keep no read state.
 
 ## Tests
@@ -331,7 +338,7 @@ venv/bin/pip install -r requirements-dev.txt
 venv/bin/python -m pytest -q
 ```
 
-The suite runs every one of the 57 tools through the MCP layer against an in-memory fake of the
+The suite runs every one of the 58 tools through the MCP layer against an in-memory fake of the
 iPasen API (`tests/fake_api.py`, invented data, no network), and checks the tool annotations, the
 preview/confirm gate in both modes (inline and Telegram, including single-use codes and lockout),
 per-child message copies, the digest and input validation. It runs on every push (GitHub Actions).

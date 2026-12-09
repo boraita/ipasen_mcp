@@ -9,6 +9,8 @@ from datetime import date, datetime, timedelta
 import httpx
 
 ANA, PABLO = "1001", "1002"
+ANA_MUSIC = "1003"  # Ana's second enrollment, at a music conservatory (two_centres=True)
+ATTACHMENT = "https://seneca.juntadeandalucia.es/api/public/mensajeria/descarga-adj-men?code="
 
 
 def _fmt(d: date) -> str:
@@ -20,6 +22,8 @@ class FakeApi:
         self.calls: list[tuple[str, str, dict, bytes]] = []
         self.login_status = 200
         self.today = date.today()
+        self.two_centres = False
+        self.downloads: list[httpx.Request] = []
 
     # ── helpers ──────────────────────────────────────────────────────────────
     def posts(self, path: str) -> list[dict]:
@@ -48,6 +52,15 @@ class FakeApi:
                     {"status": self.login_status, "detail": "Las credenciales proporcionadas no son correctas."}]})
             return httpx.Response(200, json={"access_token": "token-1", "token_type": "bearer"})
 
+        if path == "mensajeria/descarga-adj-men":
+            self.downloads.append(request)
+            code = params.get("code")
+            if code == "8":  # same-origin redirect
+                return httpx.Response(302, headers={"location": "/api/public/mensajeria/descarga-adj-men?code=7"})
+            if code == "9":  # redirect to another host
+                return httpx.Response(302, headers={"location": "https://example.org/collect"})
+            return httpx.Response(200, content=b"%PDF-1.4 fake", headers={"content-type": "application/pdf"})
+
         if request.method == "POST":
             return httpx.Response(200, json={"success": True, "data": {}}, headers={"token-renew": "token-2"})
 
@@ -58,7 +71,10 @@ class FakeApi:
 
     # ── GET endpoints ────────────────────────────────────────────────────────
     def get_generales_info_session(self, p):
-        return {"@class": "x", "simpleName": "Tutor", "sons": [
+        # Like the real API: one entry per enrollment, so a child at two centres appears twice.
+        music = [{"fullname": "Ana Prueba", "simpleName": "Ana", "enrollment": ANA_MUSIC, "course": "1º Elemental",
+                  "unity": "1E", "tutor": "Sanz, Rosa", "description": "Conservatorio Test", "centerCode": "C2", "age": 8}]
+        return {"@class": "x", "simpleName": "Tutor", "sons": (music if self.two_centres else []) + [
             {"fullname": "Ana Prueba", "simpleName": "Ana", "enrollment": ANA, "course": "3º Primaria", "unity": "3ºA",
              "tutor": "García López, Laura", "description": "CEIP Test", "centerCode": "C1", "age": 8},
             {"fullname": "Pablo Prueba", "simpleName": "Pablo", "enrollment": PABLO, "course": "5 años", "unity": "5B",
@@ -75,17 +91,23 @@ class FakeApi:
     def get_generales_home(self, p):
         return [{"session": [{"sons": [
             {"simpleName": "Ana", "enrollment": [{"enrollment": ANA, "denomination": "CEIP Test", "center": "C1",
-                                                  "phone_centro": "900000000", "web": "https://example.org", "course": "3º", "unit": "3ºA", "tutor": "García"}]},
+                                                  "phone_centro": "900000000", "web": "https://example.org", "course": "3º", "unit": "3ºA", "tutor": "García"}]
+             + ([{"enrollment": ANA_MUSIC, "denomination": "Conservatorio Test", "center": "C2"}] if self.two_centres else [])},
             {"simpleName": "Pablo", "enrollment": [{"enrollment": PABLO, "denomination": "CEIP Test", "center": "C1"}]},
         ]}]}]
 
     def get_faltas_get_faltas(self, p):
         if p.get("enrollment") != ANA:
             return []
+        # `type` is the status: J justified, I unjustified, R late arrival.
         return [{"section": "Noviembre", "items": [
-            {"codeabsence": "A1", "dateabsence": _fmt(self.today - timedelta(days=1)), "canjustified": True,
-             "section": "9:00 - 9:30", "subject": "Lengua"},
-            {"codeabsence": "A2", "dateabsence": _fmt(self.today - timedelta(days=2)), "codejustification": "J2", "motive": "Enfermedad"},
+            {"codeabsence": "A1", "type": "I", "typetext": "Injustificada", "dateabsence": _fmt(self.today - timedelta(days=1)),
+             "canjustified": True, "section": "9:00 - 9:30", "subject": "Lengua"},
+            {"codeabsence": "A2", "type": "J", "typetext": "Justificada", "dateabsence": _fmt(self.today - timedelta(days=2)),
+             "codejustification": "J2", "motive": "Enfermedad"},
+        ]}, {"section": "Octubre", "items": [
+            {"codeabsence": "A3", "type": "R", "typetext": "Retraso", "dateabsence": "20/10/2026", "canjustified": True},
+            {"codeabsence": "A4", "type": "J", "typetext": "Justificada", "dateabsence": "21/10/2026", "canjustified": True},
         ]}]
 
     def get_faltas_get_notificaciones(self, p):
@@ -137,6 +159,11 @@ class FakeApi:
              "descriptionCatacteva": "SPEAKING", "diary_score": [{"delivery_date": "15/10/2026",
                                                                    "note_array": [{"note": 10, "description": "ING.1"}]}]},
             {"description_activity": "Exam", "start_date": "23/10/2026", "professor": "Molina", "diary_score": [{}]},
+            # Like the real API: overall grade on the activity, diary_score[].note empty.
+            {"description_activity": "Project", "start_date": "05/11/2026", "professor": "Molina", "note": "7,5",
+             "diary_score": [{"note": ""}]},
+            {"description_activity": "Quiz", "start_date": "06/11/2026", "professor": "Molina", "note": "Sin Calificar",
+             "note_array": [{"note": "Sin Calificar", "description": "ING.2"}], "diary_score": [{"note": ""}]},
         ]}]}]
 
     def get_seguimiento_observaciones(self, p):
@@ -201,7 +228,7 @@ class FakeApi:
         return {"pages": 1, "messages": [
             {"id": 99, "subject": "Mensaje antiguo", "body_message": "viejo", "enrollment": int(ANA)},
             {"id": 100, "subject": "Excursión", "body_message": "<p>El martes vamos de excursión.</p>", "enrollment": int(ANA),
-             "sender": "García López, Laura", "attachments": [{"attachmentName": "a.pdf", "url": "https://example.org/a.pdf"}]},
+             "sender": "García López, Laura", "attachments": [{"attachmentName": "a.pdf", "url": ATTACHMENT + "7", "type": "pdf"}]},
             {"id": 100, "subject": "Excursión", "body_message": "<p>El martes vamos de excursión.</p>", "enrollment": int(PABLO)},
         ]}
 
